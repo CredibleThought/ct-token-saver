@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Cache, CavemanLevel, Compression, HeadroomMode, Savings } from '../types'
+import type { Cache, CavemanLevel, Compression, HeadroomMode, Residue, Savings } from '../types'
 import { slice, tokens } from './compress'
 import { isCompressible, labelOf, squeeze } from './tools'
 
@@ -42,7 +42,12 @@ const ZERO: Savings = {
   headroomBefore: 0,
   headroomAfter: 0,
   headroomRetrieved: 0,
+  headroomChecked: 0,
+  headroomRereads: 0,
 }
+
+// Totals stored by an earlier version lack the newer fields.
+const whole = (s: Partial<Savings>): Savings => ({ ...ZERO, ...s })
 
 const level = atom({ plugin: 'ct-token-saver', key: 'level' } as const, 'full' as CavemanLevel)
 const headroom = atom({ plugin: 'ct-token-saver', key: 'headroom' } as const, 'safe' as HeadroomMode)
@@ -52,6 +57,8 @@ const recent = atom({ plugin: 'ct-token-saver', key: 'recent' } as const, [] as 
 
 const NO_CACHE: Cache = { turns: 0, read: 0, written: 0, uncached: 0, lastPct: null }
 const cache = atom({ plugin: 'ct-token-saver', key: 'cache' } as const, NO_CACHE)
+const NO_RESIDUE: Residue = { pending: 0, sent: 0 }
+const residue = atom({ plugin: 'ct-token-saver', key: 'residue' } as const, NO_RESIDUE)
 
 // Share of input tokens the prompt cache served; null before any input.
 function hitPct(read: number, written: number, uncached: number): number | null {
@@ -100,8 +107,8 @@ const headroomSaved = (s: Savings) =>
 const totalSaved = (s: Savings) => s.cavemanSaved + headroomSaved(s)
 
 async function bump($: EngineInterface, fn: (s: Savings) => Savings) {
-  await update($, session, fn)
-  const all = await update($, lifetime, fn)
+  await update($, session, s => fn(whole(s)))
+  const all = await update($, lifetime, s => fn(whole(s)))
   await $.store.set('lifetime', all)
   await refreshStatus($)
 }
@@ -109,7 +116,7 @@ async function bump($: EngineInterface, fn: (s: Savings) => Savings) {
 async function refreshStatus($: EngineInterface) {
   const l = await read($, level)
   const m = await read($, headroom)
-  const s = await read($, session)
+  const s = whole(await read($, session))
   const c = await read($, cache)
   $.ui.status(`caveman ${l} · headroom ${m} · saved ~${fmt(totalSaved(s))} tok · cache ${pct(sessionPct(c))}`)
 }
@@ -161,8 +168,8 @@ async function runSetting(
     return `Headroom set to ${arg}.`
   }
   const note = await openPane($)
-  const s = await read($, session)
-  const all = await read($, lifetime)
+  const s = whole(await read($, session))
+  const all = whole(await read($, lifetime))
   return (
     `Saved ~${fmt(totalSaved(s))} tokens this session ` +
     `(caveman ~${fmt(s.cavemanSaved)}, headroom ~${fmt(headroomSaved(s))}); ` +
@@ -321,7 +328,11 @@ export const register: Register = on => {
     const id = `hr${nextId}`
     const note = `\n[headroom: output compressed, id=${id}. Call ${RETRIEVE_TOOL} for the omitted parts]`
     const c = squeeze(tool, ran.result, m, note)
-    if (c === undefined || c.after >= c.before) return ran
+    if (c === undefined) return ran
+    if (c.after >= c.before) {
+      await bump($, s => ({ ...s, headroomChecked: s.headroomChecked + c.before }))
+      return ran
+    }
 
     nextId++
     if (c.isLossy) {
@@ -341,7 +352,11 @@ export const register: Register = on => {
       headroomCalls: s.headroomCalls + 1,
       headroomBefore: s.headroomBefore + c.before,
       headroomAfter: s.headroomAfter + c.after,
+      headroomChecked: s.headroomChecked + c.before,
     }))
+    if (e.agentId === undefined) {
+      await update($, residue, r => ({ ...r, pending: r.pending + c.before - c.after }))
+    }
 
     return { result: c.result as never }
   }).catch(($, e, next) =>
@@ -364,7 +379,34 @@ export const register: Register = on => {
     })
     const cost = tokens(text)
     await bump($, s => ({ ...s, headroomRetrieved: s.headroomRetrieved + cost }))
+    if (e.agentId === undefined) {
+      // What was pulled back is in the conversation again: it no longer saves re-reads.
+      await update($, residue, r => {
+        const pending = Math.max(0, r.pending - cost)
+        return { pending, sent: Math.max(0, r.sent - (cost - (r.pending - pending))) }
+      })
+    }
     return { result: text }
+  })
+
+  // Each main-thread request re-reads every cut already sent once; cuts made
+  // since the last request count from the next one on.
+  on('turn.step', async function* ($, e, next) {
+    const step = yield* next(e)
+    if (e.agentId !== undefined || step.usage === null) return step
+    const r = await read($, residue)
+    if (r.sent > 0) await bump($, s => ({ ...s, headroomRereads: s.headroomRereads + r.sent }))
+    if (r.pending > 0) await update($, residue, x => ({ pending: 0, sent: x.sent + x.pending }))
+    return step
+  })
+
+  // Compaction replaces the conversation, cut tool output with it.
+  on('session.compact', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && done.messages !== undefined) {
+      await update($, residue, () => NO_RESIDUE)
+    }
+    return done
   })
 
   // --- The pane --------------------------------------------------------------
@@ -373,12 +415,13 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const l = await read($, level)
     const m = await read($, headroom)
-    const s = await read($, session)
-    const all = await read($, lifetime)
+    const s = whole(await read($, session))
+    const all = whole(await read($, lifetime))
     const list = await read($, recent)
     const c = await read($, cache)
     const hSaved = headroomSaved(s)
     const hPct = s.headroomBefore > 0 ? Math.round((hSaved / s.headroomBefore) * 100) : 0
+    const checkedPct = s.headroomChecked > 0 ? Math.round((hSaved / s.headroomChecked) * 100) : 0
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -409,6 +452,14 @@ export const register: Register = on => {
           <Text dimColor>
             {s.headroomCalls} outputs · {fmt(s.headroomBefore)} → {fmt(s.headroomAfter)} tokens · ~{fmt(hSaved)} saved ({hPct}%)
           </Text>
+          <Text dimColor>
+            Checked {fmt(s.headroomChecked)} tokens of tool output · cut {checkedPct}% of it
+          </Text>
+          {s.headroomRereads > 0 && (
+            <Text dimColor>
+              +{fmt(s.headroomRereads)} cut tokens not re-read by later requests (cache reads, ~0.1× input price)
+            </Text>
+          )}
           {s.headroomRetrieved > 0 && (
             <Text dimColor>{fmt(s.headroomRetrieved)} tokens pulled back via retrieve (subtracted)</Text>
           )}

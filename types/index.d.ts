@@ -17,6 +17,17 @@ export type Savings = {
   headroomBefore: number
   headroomAfter: number
   headroomRetrieved: number
+  // Tool output Headroom examined, whether or not it cut anything.
+  headroomChecked: number
+  // Cut tokens later requests would have re-read from the prompt cache.
+  headroomRereads: number
+}
+
+// Main-thread tokens Headroom cut that are still in the conversation.
+// `pending` has not yet been sent once; `sent` is re-read on each request.
+export type Residue = {
+  pending: number
+  sent: number
 }
 
 // Prompt-cache input tokens for the main thread, summed over the session,
@@ -46,6 +57,7 @@ declare module 'claude-code' {
       lifetime: Savings
       recent: Compression[]
       cache: Cache
+      residue: Residue
     }
   }
 }

@@ -18,8 +18,8 @@ const noisy =
   '\x1b[32mok\x1b[0m   \n' +
   Array.from({ length: 300 }, (_, i) => (i === 150 ? 'ERROR: boom' : `line ${i % 3 === 0 ? 'same' : i}`)).join('\n')
 
-function base(on: any, statuses: string[] = []) {
-  mock.store(on)
+function base(on: any, statuses: string[] = [], stored: Record<string, unknown> = {}) {
+  mock.store(on, stored)
   on('tool.register', () => ({ value: { tool: 'mcp__ct-token-saver__headroom_retrieve' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', (_: unknown, e: { text?: string }) => {
@@ -177,5 +177,63 @@ test('prompt cache hit rate shows in the pane and status, and resets', async ($,
   expect(await ui.find({ type: 'Text', text: /2 turns · last turn 90%/ })).toBeDefined()
   await ui.press({ key: 'reset' })
   expect(await ui.find({ type: 'Text', text: /Prompt cache · — hit/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('headroom counts checked output and cut tokens later requests skip re-reading', async ($, on) => {
+  base(on)
+  const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage }
+  })
+  const summary = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }))
+  on('tool.call', { tool: 'Glob' }, () => ({ result: { filenames: ['/a/x.ts'], numFiles: 1 } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__ct-token-saver__settings', headroom: 'aggressive' } as any)
+
+  // Nothing to cut: checked, not saved.
+  await $.tool.call({ tool: 'Glob', pattern: '*' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  const step = async (index: number) => {
+    const stream = $.turn.step({ turnId: 't', index, model: 'm', messageCount: 1 } as any)
+    for await (const _ of stream);
+    return stream.result
+  }
+  await step(0) // first request sends the cut output once
+  await step(1) // second request would have re-read the cut tokens
+  await step(2)
+
+  const rereadLine = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const t = await ui.find({ type: 'Text', text: /cut tokens not re-read/ })
+    await ui.unmount()
+    return t?.text
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Checked \S+ tokens of tool output · cut \d+% of it/ })).toBeDefined()
+  await ui.unmount()
+  const two = await rereadLine()
+  expect(two).toBeDefined()
+
+  // After compaction the cut output is gone, so no more re-reads accrue.
+  await $.session.compact({ trigger: 'manual', messages: summary } as any)
+  await step(3)
+  expect(await rereadLine()).toBe(two)
+})
+
+test('totals stored by v0.5.0 load without the new fields', async ($, on) => {
+  base(on, [], {
+    lifetime: {
+      cavemanTurns: 1, cavemanOutputTokens: 10, cavemanSaved: 20,
+      headroomCalls: 0, headroomBefore: 0, headroomAfter: 0, headroomRetrieved: 0,
+    },
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /NaN/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Checked \S+ tokens/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /All time: ~2\d tokens/ })).toBeDefined()
   await ui.unmount()
 })

@@ -52,7 +52,7 @@ Asking in plain words ("set caveman to lite") works too. Typed forms are answere
   - **WebFetch** and **connector (MCP) output**, such as browser page text: the same clean-up as Bash.
   - `aggressive` also drops the middle of very long output and most items of big JSON arrays, always keeping error and warning lines. The original is kept so Claude can fetch it with the `headroom_retrieve` tool, and those tokens are subtracted from the savings.
   - Never touched: file reads and edits (Read, Edit, Write) and document connectors (Docs, Sheets, Drive, Notion, Confluence, Word, Excel), where Claude needs the exact text to edit.
-- **The pane** shows session and all-time totals, level and mode buttons, the prompt cache hit rate (session and last turn), and recent compressions. The status line shows the running total and the session's cache hit rate. Where the app can't draw panes (cloud chats in the desktop app), use the commands above.
+- **The pane** shows session and all-time totals, level and mode buttons, the prompt cache hit rate (session and last turn), and recent compressions. Under Headroom it also shows how much tool output was checked (so a small saving reads as little to cut, not a fault) and the cut tokens that later requests no longer re-read. Those re-reads are cache reads, billed at about a tenth of the input price, so they are listed apart from the main total. The status line shows the running total and the session's cache hit rate. Where the app can't draw panes (cloud chats in the desktop app), use the commands above.
 
 Your level, mode and all-time total persist across sessions.
 
