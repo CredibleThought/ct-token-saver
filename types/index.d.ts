@@ -55,6 +55,22 @@ export type Shots = {
   prunedTokens: number
 }
 
+// The context window and Claude Code's own auto-compact setting, as
+// $.session.usage() reports them after each turn.
+export type Ctx = {
+  // Input tokens the last response was answered over; null before one.
+  tokens: number | null
+  // The model's context window.
+  window: number
+  // The window auto-compaction measures against, and the token count it
+  // runs at; null when unknown or auto-compaction is off.
+  compactWindow: number | null
+  threshold: number | null
+  isAutoCompactOn: boolean
+  // Who set the compaction window: auto, model-default, settings, env, ...
+  source: string | null
+}
+
 export type Compression = {
   id: string
   tool: string
@@ -75,6 +91,7 @@ declare module 'claude-code' {
       residue: Residue
       shots: Shots
       autoPrune: boolean
+      ctx: Ctx
     }
   }
 }

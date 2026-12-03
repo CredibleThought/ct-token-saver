@@ -359,3 +359,52 @@ test('pruning leaves a compaction from anyone else to core', async ($, on) => {
   const done = await $.session.compact({ trigger: 'plugin', messages: [] } as any)
   expect((done.messages as any[])[0].text).toBe('summary')
 })
+
+test('the pane shows the context window and sets Claude Code\'s auto-compact window', async ($, on) => {
+  base(on)
+  const clock = mock.clock(on)
+  on('ui.toast', () => ({ value: undefined }))
+  let window = { size: 1_000_000, source: 'model-default' }
+  const ran: string[] = []
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      rateLimits: [],
+      context: {
+        tokens: 120_000,
+        window: 1_000_000,
+        percent: 12,
+        breakdown: {
+          rawMaxTokens: window.size,
+          autocompactSource: window.source,
+          autoCompactThreshold: window.size - 20_000,
+          isAutoCompactEnabled: true,
+        },
+      },
+    },
+  }))
+  on('command.run', (_: unknown, e: { command: string; args: string }) => {
+    ran.push(`${e.command} ${e.args}`)
+    window = { size: 200_000, source: 'settings' }
+    return { text: 'Auto-compact window set to 200k' }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /Context · 120k of 1\.0M \(12%\)/ })).toBeDefined()
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Auto-compacts at ~980k tokens · window 1\.0M \(the model's default\)/ })).toBeDefined()
+  await ui.press({ key: 'window-200k' })
+  expect(ran).toEqual(['autocompact 200k'])
+  expect(await ui.find({ type: 'Text', text: /Auto-compacts at ~180k tokens · window 200k \(your setting\)/ })).toBeDefined()
+  await ui.unmount()
+
+  // From a tool call the command waits until the turn is over.
+  const said = await $.tool.call({ tool: 'mcp__ct-token-saver__settings', compactwindow: 'auto' } as any)
+  expect(String(said.result)).toContain('once this turn ends')
+  await clock.advance(0)
+  expect(ran).toEqual(['autocompact 200k', 'autocompact auto'])
+})

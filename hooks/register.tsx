@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Cache, CavemanLevel, Compression, HeadroomMode, Residue, Savings, Shots } from '../types'
+import type { Cache, CavemanLevel, Compression, Ctx, HeadroomMode, Residue, Savings, Shots } from '../types'
 import { slice, tokens } from './compress'
 import { findShots, SCREENSHOT_PROMPT } from './images'
 import { pruneMessages, toRemove } from './prune'
@@ -74,6 +74,72 @@ const residue = atom({ plugin: 'ct-token-saver', key: 'residue' } as const, NO_R
 const NO_SHOTS: Shots = { count: 0, tokens: 0, pending: 0, sent: 0, rereads: 0, pruned: 0, prunedTokens: 0 }
 const shots = atom({ plugin: 'ct-token-saver', key: 'shots' } as const, NO_SHOTS)
 const autoPrune = atom({ plugin: 'ct-token-saver', key: 'autoPrune' } as const, false)
+const NO_CTX: Ctx = { tokens: null, window: 0, compactWindow: null, threshold: null, isAutoCompactOn: true, source: null }
+const ctx = atom({ plugin: 'ct-token-saver', key: 'ctx' } as const, NO_CTX)
+
+// Auto-compact window choices offered in the pane, as /autocompact takes them.
+const WINDOWS = ['auto', '400k', '200k'] as const
+type WindowChoice = (typeof WINDOWS)[number]
+const WINDOW_TOKENS: Record<Exclude<WindowChoice, 'auto'>, number> = { '400k': 400_000, '200k': 200_000 }
+const SOURCE_LABEL: Record<string, string> = {
+  auto: "the model's limit",
+  'model-default': "the model's default",
+  settings: 'your setting',
+  env: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+  clientdata: 'your account',
+  experiment: 'an experiment',
+  'unknown-model': 'default for an unrecognised model',
+}
+
+// One sentence on the context and auto-compaction, for the text answer.
+function contextLine(c: Ctx): string {
+  if (c.window === 0) return ''
+  const used = c.tokens === null ? '' : ` Context: ${fmt(c.tokens)} of ${fmt(c.window)}.`
+  if (!c.isAutoCompactOn) return `${used} Auto-compact is off.`
+  return `${used} Auto-compacts at ~${c.threshold === null ? '?' : fmt(c.threshold)} tokens (window ${c.compactWindow === null ? '?' : fmt(c.compactWindow)}, ${SOURCE_LABEL[c.source ?? ''] ?? 'unknown'}).`
+}
+
+// Which pane choice the current window matches, if any.
+function windowChoice(c: Ctx): WindowChoice | undefined {
+  if (c.source === 'auto' || c.source === 'model-default') return 'auto'
+  const hit = (Object.keys(WINDOW_TOKENS) as Exclude<WindowChoice, 'auto'>[]).find(k => WINDOW_TOKENS[k] === c.compactWindow)
+  return hit
+}
+
+// Reads the window and Claude Code's auto-compact threshold. The summary
+// breakdown is estimated locally and sends no request.
+async function refreshCtx($: EngineInterface) {
+  const u = await $.session.usage({ breakdown: 'summary' })
+  const b = u.context.breakdown
+  await update($, ctx, () => ({
+    tokens: u.context.tokens ?? null,
+    window: u.context.window,
+    compactWindow: b?.rawMaxTokens ?? null,
+    threshold: b?.isAutoCompactEnabled === false ? null : (b?.autoCompactThreshold ?? null),
+    isAutoCompactOn: b?.isAutoCompactEnabled ?? true,
+    source: b?.autocompactSource ?? null,
+  }))
+}
+
+// Sets Claude Code's own auto-compact window through its /autocompact
+// command, so the mod keeps no threshold of its own.
+async function setWindow($: EngineInterface, choice: WindowChoice): Promise<string> {
+  const ran = await $.command.run({ command: 'autocompact', args: choice } as never)
+  await refreshCtx($)
+  return ran.text ?? `Auto-compact window set to ${choice}.`
+}
+
+// From a tool call, which holds the turn the command would wait on: run
+// it once the session is idle and report with a toast.
+function queueWindow($: EngineInterface, choice: WindowChoice): string {
+  $.clock.after(0, () => {
+    void setWindow($, choice).then(
+      text => $.ui.toast(text),
+      (err: unknown) => $.ui.log(`ct-token-saver: could not set the auto-compact window (${String(err)})`),
+    )
+  })
+  return `Setting the auto-compact window to ${choice} once this turn ends.`
+}
 
 // A screenshot tool result, kept so pruning can find it and retrieval can
 // bring it back. `liveUses` are the tool_use_ids whose results still hold
@@ -212,7 +278,9 @@ async function runSetting(
   return (
     `Saved ~${fmt(totalSaved(s))} tokens this session ` +
     `(caveman ~${fmt(s.cavemanSaved)}, headroom ~${fmt(headroomSaved(s))}); ` +
-    `~${fmt(totalSaved(all))} all time. Caveman: ${await read($, level)}, headroom: ${await read($, headroom)}.${note}`
+    `~${fmt(totalSaved(all))} all time. Caveman: ${await read($, level)}, headroom: ${await read($, headroom)}.` +
+    contextLine(await read($, ctx)) +
+    note
   )
 }
 
@@ -328,6 +396,7 @@ export const register: Register = on => {
           headroom: { type: 'string', description: `Headroom mode: ${MODES.join(', ')}. Empty string: report the current mode.` },
           show: { type: 'boolean', description: 'Open the savings pane and report totals' },
           prune: { type: 'boolean', description: `Remove old screenshots from the conversation, keeping the newest ${KEEP_SHOTS}; runs when the current turn ends` },
+          compactwindow: { type: 'string', description: `Claude Code's auto-compact window: ${WINDOWS.join(', ')} (runs its /autocompact command; saved in user settings for the current model, all sessions)` },
           autoprune: { type: 'string', description: `"on" or "off": remove old screenshots by themselves once over ~${AUTO_PRUNE_AT / 1000}k image tokens` },
         },
       },
@@ -336,7 +405,9 @@ export const register: Register = on => {
     void $.ui.open({ id: PANE, title: PANE_TITLE })
     await refreshStatus($)
 
-    return next(e)
+    const started = await next(e)
+    await refreshCtx($).catch(() => undefined)
+    return started
   })
 
   // Slash forms come from the plugin's skills (skills/*/SKILL.md), which
@@ -372,6 +443,14 @@ export const register: Register = on => {
       const isOn = input.autoprune.trim().toLowerCase() === 'on'
       await setAutoPrune($, isOn)
       parts.push(`Auto-remove of old screenshots ${isOn ? 'on' : 'off'}.`)
+    }
+    if (typeof input.compactwindow === 'string') {
+      const w = input.compactwindow.trim().toLowerCase()
+      parts.push(
+        (WINDOWS as readonly string[]).includes(w)
+          ? queueWindow($, w as WindowChoice)
+          : `Unknown window "${w}". Use one of: ${WINDOWS.join(', ')}.`,
+      )
     }
     if (input.prune === true) parts.push(requestPrune($))
     if (parts.length === 0 || input.show === true) parts.push(await runSetting($, 'tokens-saved', ''))
@@ -410,6 +489,7 @@ export const register: Register = on => {
       }))
       await refreshStatus($)
     }
+    if (e.agentId === undefined) await refreshCtx($).catch(() => undefined)
     if (e.agentId === undefined && (await read($, autoPrune))) {
       const sh = await read($, shots)
       if (sh.pending + sh.sent >= AUTO_PRUNE_AT && toRemove(liveShots(), KEEP_SHOTS).length > 0) requestPrune($)
@@ -632,6 +712,8 @@ export const register: Register = on => {
     const c = await read($, cache)
     const sh = await read($, shots)
     const auto = await read($, autoPrune)
+    const cx = await read($, ctx)
+    const chosen = windowChoice(cx)
     const hSaved = headroomSaved(s)
     const hPct = s.headroomBefore > 0 ? Math.round((hSaved / s.headroomBefore) * 100) : 0
     const checkedPct = s.headroomChecked > 0 ? Math.round((hSaved / s.headroomChecked) * 100) : 0
@@ -685,6 +767,33 @@ export const register: Register = on => {
             {fmt(c.uncached)} uncached
           </Text>
         </Box>
+
+        {cx.window > 0 && (
+          <Box flexDirection="column">
+            <Text bold>
+              Context · {cx.tokens === null ? '—' : `${fmt(cx.tokens)} of ${fmt(cx.window)}`}
+              {cx.tokens !== null ? ` (${Math.round((cx.tokens / cx.window) * 100)}%)` : ''}
+            </Text>
+            <Text dimColor>
+              {cx.isAutoCompactOn
+                ? `Auto-compacts at ~${cx.threshold === null ? '?' : fmt(cx.threshold)} tokens · window ${cx.compactWindow === null ? '?' : fmt(cx.compactWindow)} (${SOURCE_LABEL[cx.source ?? ''] ?? 'unknown'})`
+                : 'Auto-compact is off'}
+            </Text>
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              {WINDOWS.map(w => (
+                <Button
+                  key={`window-${w}`}
+                  label={w === chosen ? `[${w}]` : w}
+                  onPress={async () => $.ui.toast(await setWindow($, w))}
+                />
+              ))}
+            </Box>
+            <Text dimColor>
+              Smaller: each request re-reads less, but compaction comes sooner and keeps less detail. Runs Claude Code's
+              own /autocompact: saved in your user settings for the current model.
+            </Text>
+          </Box>
+        )}
 
         {(sh.count > 0 || sh.pruned > 0) && (
           <Box flexDirection="column">
