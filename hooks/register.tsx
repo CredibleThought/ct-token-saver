@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Cache, CavemanLevel, Compression, HeadroomMode, Residue, Savings } from '../types'
+import type { Cache, CavemanLevel, Compression, HeadroomMode, Residue, Savings, Shots } from '../types'
 import { slice, tokens } from './compress'
+import { findShots, SCREENSHOT_PROMPT } from './images'
+import { pruneMessages, toRemove } from './prune'
 import { isCompressible, labelOf, squeeze } from './tools'
 
 const PLUGIN = 'ct-token-saver'
@@ -10,6 +12,16 @@ const PANE = 'ct-token-saver'
 const PANE_TITLE = 'Token saver'
 const RETRIEVE = 'headroom_retrieve'
 const RETRIEVE_TOOL = `mcp__${PLUGIN}__${RETRIEVE}`
+const SHOT_RETRIEVE = 'screenshot_retrieve'
+const SHOT_RETRIEVE_TOOL = `mcp__${PLUGIN}__${SHOT_RETRIEVE}`
+const OWN_TOOL = /^mcp__ct-token-saver__/
+
+// Pruning keeps the newest screenshots; auto-prune runs once this many
+// image tokens are in the conversation.
+const KEEP_SHOTS = 3
+const AUTO_PRUNE_AT = 20_000
+// Screenshots whose images stay retrievable; older ones keep only their stub.
+const ARCHIVE_IMAGES = 40
 
 const LEVELS: readonly CavemanLevel[] = [
   'off',
@@ -59,6 +71,33 @@ const NO_CACHE: Cache = { turns: 0, read: 0, written: 0, uncached: 0, lastPct: n
 const cache = atom({ plugin: 'ct-token-saver', key: 'cache' } as const, NO_CACHE)
 const NO_RESIDUE: Residue = { pending: 0, sent: 0 }
 const residue = atom({ plugin: 'ct-token-saver', key: 'residue' } as const, NO_RESIDUE)
+const NO_SHOTS: Shots = { count: 0, tokens: 0, pending: 0, sent: 0, rereads: 0, pruned: 0, prunedTokens: 0 }
+const shots = atom({ plugin: 'ct-token-saver', key: 'shots' } as const, NO_SHOTS)
+const autoPrune = atom({ plugin: 'ct-token-saver', key: 'autoPrune' } as const, false)
+
+// A screenshot tool result, kept so pruning can find it and retrieval can
+// bring it back. `liveUses` are the tool_use_ids whose results still hold
+// it in the conversation (a retrieval adds one).
+type Archived = {
+  id: string
+  label: string
+  width: number
+  height: number
+  tokens: number
+  images: { data: string; mimeType: string }[] | undefined
+  liveUses: string[]
+}
+
+const stubText = (a: Archived) =>
+  `[screenshot ${a.id} removed to save tokens: ${a.width}×${a.height}, ~${a.tokens} tokens, from ${a.label}. ` +
+  `The screen has likely changed since. Call ${SHOT_RETRIEVE_TOOL} with id "${a.id}" only if you must see it again.]`
+
+// Image tokens a pruned-away screenshot leaves the conversation: off what
+// was sent first, then off what was not yet.
+function dropLive(x: Shots, tokens: number): Shots {
+  const fromSent = Math.min(x.sent, tokens)
+  return { ...x, sent: x.sent - fromSent, pending: Math.max(0, x.pending - (tokens - fromSent)) }
+}
 
 // Share of input tokens the prompt cache served; null before any input.
 function hitPct(read: number, written: number, uncached: number): number | null {
@@ -181,6 +220,58 @@ async function runSetting(
 // "caveman ultra", "!caveman ultra", "headroom safe", "tokens saved".
 const TYPED = /^\s*[!/]?\s*(?:ct[ -])?(caveman|headroom|tokens[ -]?saved|token[ -]saver|(?<=ct[ -])tokens)\b\s*([\w-]*)\s*$/i
 
+// --- Screenshot archive and pruning (module state: starts over on reload) ---
+
+// Screenshots seen this session, oldest first (a retrieval moves one last).
+const archive = new Map<string, Archived>()
+const byUse = new Map<string, string>()
+let nextShot = 1
+const newShotId = () => `ss${nextShot++}`
+// The instructions this mod's own compaction carries, so the compact hook
+// knows to prune instead of letting core summarize.
+const PRUNE_MARK = 'ct-token-saver: remove old screenshots'
+let pruneQueued = false
+
+const liveShots = () => [...archive.values()].filter(a => a.liveUses.length > 0)
+
+async function setAutoPrune($: EngineInterface, isOn: boolean) {
+  await update($, autoPrune, () => isOn)
+  await $.store.set('autoPrune', isOn)
+}
+
+// Compacting is refused while a turn runs, so pruning waits for the turn
+// to end, trying again every 2 s for up to a minute. Headless sessions (the
+// desktop app, the SDK, -p) refuse a plugin's compaction outright and run
+// one only as the /compact command, so there the mod runs that command,
+// which is queued until the session is idle. Either way the compact hook below
+// recognises PRUNE_MARK and prunes instead of summarizing.
+function requestPrune($: EngineInterface): string {
+  const old = toRemove(liveShots(), KEEP_SHOTS)
+  if (old.length === 0) return `No old screenshots to remove (the newest ${KEEP_SHOTS} are kept).`
+  if (!pruneQueued) {
+    pruneQueued = true
+    let tries = 0
+    const attempt = async () => {
+      tries++
+      try {
+        const r = await $.session.compact({ instructions: PRUNE_MARK })
+        pruneQueued = false
+        if (r.skip !== undefined) $.ui.toast(`Screenshots not removed: ${r.skip}`)
+      } catch (err) {
+        if (/headless/i.test(String(err))) {
+          pruneQueued = false
+          void $.command.run({ command: 'compact', args: PRUNE_MARK } as never).catch((e2: unknown) =>
+            $.ui.log(`ct-token-saver: could not remove screenshots (${String(e2)})`),
+          )
+        } else if (tries < 30) $.clock.after(2000, () => void attempt())
+        else pruneQueued = false
+      }
+    }
+    $.clock.after(0, () => void attempt())
+  }
+  return `Removing ${old.length} old screenshots once this turn ends (the newest ${KEEP_SHOTS} stay).`
+}
+
 export const register: Register = on => {
   // Originals of lossy compressions, so the model can get them back.
   const stash = new Map<string, string>()
@@ -199,6 +290,7 @@ export const register: Register = on => {
     if (storedAll !== null && typeof storedAll === 'object' && !Array.isArray(storedAll)) {
       await update($, lifetime, () => ({ ...ZERO, ...(storedAll as Partial<Savings>) }))
     }
+    if ((await $.store.get('autoPrune')) === true) await update($, autoPrune, () => true)
 
     await $.tool.register({
       name: RETRIEVE,
@@ -216,6 +308,16 @@ export const register: Register = on => {
       },
     })
     await $.tool.register({
+      name: SHOT_RETRIEVE,
+      description:
+        'Get back a screenshot that ct-token-saver removed from the conversation. Pass the id from a "[screenshot ssN removed ...]" note. Use only when the old image is truly needed; take a fresh screenshot to see the screen as it is now.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+      },
+    })
+    await $.tool.register({
       name: 'settings',
       description:
         'ct-token-saver mod: set the caveman reply level and/or the headroom tool-output compression mode, or show tokens saved. Use when the user asks to change caveman level, headroom mode, or see token savings.',
@@ -225,6 +327,8 @@ export const register: Register = on => {
           caveman: { type: 'string', description: `Caveman level: ${LEVELS.join(', ')}. Empty string: report the current level.` },
           headroom: { type: 'string', description: `Headroom mode: ${MODES.join(', ')}. Empty string: report the current mode.` },
           show: { type: 'boolean', description: 'Open the savings pane and report totals' },
+          prune: { type: 'boolean', description: `Remove old screenshots from the conversation, keeping the newest ${KEEP_SHOTS}; runs when the current turn ends` },
+          autoprune: { type: 'string', description: `"on" or "off": remove old screenshots by themselves once over ~${AUTO_PRUNE_AT / 1000}k image tokens` },
         },
       },
       isDeferred: false,
@@ -264,6 +368,12 @@ export const register: Register = on => {
     const parts: string[] = []
     if (typeof input.caveman === 'string') parts.push(await runSetting($, 'caveman', input.caveman))
     if (typeof input.headroom === 'string') parts.push(await runSetting($, 'headroom', input.headroom))
+    if (typeof input.autoprune === 'string') {
+      const isOn = input.autoprune.trim().toLowerCase() === 'on'
+      await setAutoPrune($, isOn)
+      parts.push(`Auto-remove of old screenshots ${isOn ? 'on' : 'off'}.`)
+    }
+    if (input.prune === true) parts.push(requestPrune($))
     if (parts.length === 0 || input.show === true) parts.push(await runSetting($, 'tokens-saved', ''))
     return { result: parts.join(' ') }
   })
@@ -278,14 +388,13 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     const l = await read($, level)
-    if (l === 'off') return composed
-
-    return {
-      sections: [
-        ...composed.sections,
-        { id: `${PLUGIN}:caveman`, text: cavemanPrompt(l), scope: 'session' as const },
-      ],
-    }
+    const m = await read($, headroom)
+    const added = [
+      ...(l === 'off' ? [] : [{ id: `${PLUGIN}:caveman`, text: cavemanPrompt(l), scope: 'session' as const }]),
+      ...(m === 'off' ? [] : [{ id: `${PLUGIN}:screenshots`, text: SCREENSHOT_PROMPT, scope: 'session' as const }]),
+    ]
+    if (added.length === 0) return composed
+    return { sections: [...composed.sections, ...added] }
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -301,6 +410,10 @@ export const register: Register = on => {
       }))
       await refreshStatus($)
     }
+    if (e.agentId === undefined && (await read($, autoPrune))) {
+      const sh = await read($, shots)
+      if (sh.pending + sh.sent >= AUTO_PRUNE_AT && toRemove(liveShots(), KEEP_SHOTS).length > 0) requestPrune($)
+    }
     const l = await read($, level)
     const out = e.usage?.output_tokens ?? 0
     if (e.agentId === undefined && l !== 'off' && out > 0) {
@@ -315,6 +428,46 @@ export const register: Register = on => {
     }
     return done
   })
+
+  // --- Screenshots: count image blocks in connector output ------------------
+  // Browser and desktop control tools are connectors (mcp__*).
+
+  on('tool.call', { tool: /^mcp__/ }, async ($, e, next) => {
+    const ran = await next(e)
+    if (OWN_TOOL.test(String(e.tool))) return ran
+    if (e.agentId !== undefined || ran.deny !== undefined || ran.isError === true) return ran
+    const found = findShots(ran.result)
+    if (found.length === 0) return ran
+    const cost = found.reduce((sum, one) => sum + one.tokens, 0)
+    const use = e.tool_use_id
+    if (use !== undefined && use !== '') {
+      const first = found[0] as (typeof found)[number]
+      const id = newShotId()
+      archive.set(id, {
+        id,
+        label: labelOf(String(e.tool), e as unknown as Record<string, unknown>),
+        width: first.width,
+        height: first.height,
+        tokens: cost,
+        images: found.map(f => ({ data: f.data, mimeType: f.mimeType })),
+        liveUses: [use],
+      })
+      byUse.set(use, id)
+      // Older images go; their stubs and counts stay.
+      const kept = [...archive.values()].filter(a => a.images !== undefined)
+      for (const a of kept.slice(0, Math.max(0, kept.length - ARCHIVE_IMAGES))) a.images = undefined
+    }
+    await update($, shots, x => ({
+      ...x,
+      count: x.count + found.length,
+      tokens: x.tokens + cost,
+      pending: x.pending + cost,
+    }))
+    return ran
+  }).catch(($, e, next) =>
+    // Counting failed: the output itself is untouched.
+    next(e),
+  )
 
   // --- Headroom: compress tool output, serve retrievals ----------------------
 
@@ -389,6 +542,32 @@ export const register: Register = on => {
     return { result: text }
   })
 
+  on('tool.call', { tool: /^mcp__ct-token-saver__screenshot_retrieve$/ }, async ($, e) => {
+    const input = e as unknown as Record<string, unknown>
+    const id = String(input.id ?? '')
+    const a = archive.get(id)
+    if (a === undefined || a.images === undefined) {
+      return { result: `Screenshot "${id}" is no longer stored. Take a new screenshot instead.` }
+    }
+    const use = e.tool_use_id
+    if (use !== undefined && use !== '' && e.agentId === undefined) {
+      a.liveUses.push(use)
+      byUse.set(use, id)
+      // Back in the conversation: newest again, so the next prune keeps it.
+      archive.delete(id)
+      archive.set(id, a)
+      await update($, shots, x => ({ ...x, pending: x.pending + a.tokens }))
+    }
+    // A registered tool answers with a string or a list of Messages API
+    // content blocks (images in `source` form; MCP's `data` form is dropped).
+    return {
+      result: [
+        { type: 'text', text: `Screenshot ${id} (${a.width}×${a.height}) from ${a.label}, as it was then:` },
+        ...a.images.map(img => ({ type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.data } })),
+      ] as never,
+    }
+  })
+
   // Each main-thread request re-reads every cut already sent once; cuts made
   // since the last request count from the next one on.
   on('turn.step', async function* ($, e, next) {
@@ -397,14 +576,46 @@ export const register: Register = on => {
     const r = await read($, residue)
     if (r.sent > 0) await bump($, s => ({ ...s, headroomRereads: s.headroomRereads + r.sent }))
     if (r.pending > 0) await update($, residue, x => ({ pending: 0, sent: x.sent + x.pending }))
+    const sh = await read($, shots)
+    if (sh.sent > 0 || sh.pending > 0) {
+      await update($, shots, x => ({ ...x, rereads: x.rereads + x.sent, pending: 0, sent: x.sent + x.pending }))
+    }
     return step
   })
 
   // Compaction replaces the conversation, cut tool output with it.
+  // This mod's own compaction (pruning) hands back the conversation with old
+  // screenshots stubbed out instead of a summary.
   on('session.compact', async ($, e, next) => {
+    if (e.instructions?.trim() === PRUNE_MARK && e.agentId === undefined && e.trigger !== 'precompute') {
+      const old = toRemove(liveShots(), KEEP_SHOTS)
+      const stubs = new Map<string, string>()
+      for (const a of old) for (const u of a.liveUses) stubs.set(u, stubText(a))
+      const p = pruneMessages(e.messages, stubs)
+      if (p.removed.length === 0) return { skip: 'no old screenshots were found in the conversation' }
+      let tokens = 0
+      const shotsRemoved = new Set<string>()
+      for (const u of p.removed) {
+        const a = archive.get(byUse.get(u) ?? '')
+        if (a === undefined) continue
+        a.liveUses = a.liveUses.filter(x => x !== u)
+        tokens += a.tokens
+        shotsRemoved.add(a.id)
+      }
+      $.ui.toast(`Removed ${shotsRemoved.size} old screenshots (~${fmt(tokens)} tokens) from the conversation.`)
+      await update($, shots, x => ({
+        ...dropLive(x, tokens),
+        pruned: x.pruned + shotsRemoved.size,
+        prunedTokens: x.prunedTokens + tokens,
+      }))
+      return { messages: p.messages }
+    }
+
     const done = await next(e)
     if (e.agentId === undefined && e.trigger !== 'precompute' && done.messages !== undefined) {
       await update($, residue, () => NO_RESIDUE)
+      await update($, shots, x => ({ ...x, pending: 0, sent: 0 }))
+      for (const a of archive.values()) a.liveUses = []
     }
     return done
   })
@@ -419,6 +630,8 @@ export const register: Register = on => {
     const all = whole(await read($, lifetime))
     const list = await read($, recent)
     const c = await read($, cache)
+    const sh = await read($, shots)
+    const auto = await read($, autoPrune)
     const hSaved = headroomSaved(s)
     const hPct = s.headroomBefore > 0 ? Math.round((hSaved / s.headroomBefore) * 100) : 0
     const checkedPct = s.headroomChecked > 0 ? Math.round((hSaved / s.headroomChecked) * 100) : 0
@@ -473,6 +686,35 @@ export const register: Register = on => {
           </Text>
         </Box>
 
+        {(sh.count > 0 || sh.pruned > 0) && (
+          <Box flexDirection="column">
+            <Text bold>Screenshots · {sh.count} · ~{fmt(sh.tokens)} tokens</Text>
+            <Text dimColor>
+              ~{fmt(Math.round(sh.tokens / sh.count))} tokens each · ~{fmt(sh.pending + sh.sent)} still in the conversation
+            </Text>
+            {sh.rereads > 0 && (
+              <Text dimColor>{fmt(sh.rereads)} image tokens re-read by later requests (cache reads, ~0.1× input price)</Text>
+            )}
+            {sh.pruned > 0 && (
+              <Text dimColor>
+                Removed {sh.pruned} old screenshots (~{fmt(sh.prunedTokens)} tokens) · later requests no longer re-read them
+              </Text>
+            )}
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              <Button
+                key="prune"
+                label={`Remove old screenshots (keep ${KEEP_SHOTS})`}
+                onPress={() => $.ui.toast(requestPrune($))}
+              />
+              <Button
+                key="autoprune"
+                label={auto ? '[auto-remove on]' : 'auto-remove off'}
+                onPress={() => setAutoPrune($, !auto)}
+              />
+            </Box>
+          </Box>
+        )}
+
         {list.length > 0 && (
           <Box flexDirection="column">
             <Text bold>Recent compressions</Text>
@@ -491,6 +733,7 @@ export const register: Register = on => {
             await update($, session, () => ZERO)
             await update($, recent, () => [])
             await update($, cache, () => NO_CACHE)
+            await update($, shots, x => ({ ...NO_SHOTS, pending: x.pending, sent: x.sent }))
             await refreshStatus($)
           }}
         />

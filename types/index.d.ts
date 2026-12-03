@@ -40,6 +40,21 @@ export type Cache = {
   lastPct: number | null
 }
 
+// Screenshots (image blocks in tool output) in the main thread this
+// session. `pending` and `sent` work as in Residue: image tokens still in
+// the conversation, not yet sent once, and re-read on each request.
+export type Shots = {
+  count: number
+  tokens: number
+  pending: number
+  sent: number
+  // Image tokens later requests re-read from the prompt cache.
+  rereads: number
+  // Screenshots taken out of the conversation by pruning, and their tokens.
+  pruned: number
+  prunedTokens: number
+}
+
 export type Compression = {
   id: string
   tool: string
@@ -58,6 +73,8 @@ declare module 'claude-code' {
       recent: Compression[]
       cache: Cache
       residue: Residue
+      shots: Shots
+      autoPrune: boolean
     }
   }
 }

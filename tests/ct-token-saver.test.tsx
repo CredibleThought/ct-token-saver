@@ -237,3 +237,125 @@ test('totals stored by v0.5.0 load without the new fields', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /All time: ~2\d tokens/ })).toBeDefined()
   await ui.unmount()
 })
+
+// Headers only: a 1280 x 800 PNG and an 800 x 600 JPEG behind an EXIF segment.
+const PNG_1280x800 = 'iVBORw0KGgoAAAANSUhEUgAABQAAAAMgCAYAAAAAAAAAAAAAAA=='
+const JPEG_800x600 = '/9j/4QASRXhpZgAAAAAAAAAAAAAAAP/AABEIAlgDIAMAAAAAAAAAAAA='
+
+test('screenshots in tool output are counted and their re-reads tallied', async ($, on) => {
+  base(on)
+  const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' }
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage }
+  })
+  const summary = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }))
+  on('tool.call', (_: unknown, e: { tool: string }) =>
+    e.tool === 'mcp__browser__screenshot'
+      ? { result: { content: [{ type: 'text', text: 'ok' }, { type: 'image', data: PNG_1280x800, mimeType: 'image/png' }] } }
+      : e.tool === 'mcp__desktop__screenshot'
+        ? { result: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: JPEG_800x600 } }] }
+        : { result: {} },
+  )
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const shot = await $.tool.call({ tool: 'mcp__browser__screenshot' } as any)
+  // The image reaches the model untouched.
+  expect((shot.result as { content: { data?: string }[] }).content[1]?.data).toBe(PNG_1280x800)
+  await $.tool.call({ tool: 'mcp__desktop__screenshot' } as any)
+
+  const line = async (text: RegExp) => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const t = await ui.find({ type: 'Text', text })
+    await ui.unmount()
+    return t?.text
+  }
+  // 1280 x 800 / 750 = 1366, 800 x 600 / 750 = 640.
+  expect(await line(/Screenshots · 2 · ~2\.0k tokens/)).toBeDefined()
+  expect(await line(/~1\.0k tokens each · ~2\.0k still in the conversation/)).toBeDefined()
+
+  const step = async (index: number) => {
+    const stream = $.turn.step({ turnId: 't', index, model: 'm', messageCount: 1 } as any)
+    for await (const _ of stream);
+  }
+  await step(0)
+  await step(1)
+  expect(await line(/2\.0k image tokens re-read/)).toBeDefined()
+
+  await $.session.compact({ trigger: 'manual', messages: summary } as any)
+  expect(await line(/~0 still in the conversation/)).toBeDefined()
+})
+
+test('the screenshot guidance joins the system prompt while headroom is on', async ($, on) => {
+  base(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ids = async () =>
+    (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as any)).sections.map((s: { id: string }) => s.id)
+  expect(await ids()).toContain('ct-token-saver:screenshots')
+  await $.tool.call({ tool: 'mcp__ct-token-saver__settings', headroom: 'off' } as any)
+  expect(await ids()).not.toContain('ct-token-saver:screenshots')
+})
+
+test('pruning stubs out old screenshots, keeps the newest three, and retrieves one', async ($, on) => {
+  base(on)
+  // Holds the queued prune's timer; the test runs the compaction itself.
+  mock.clock(on)
+  on('tool.call', (_: unknown, e: { tool: string }) =>
+    e.tool === 'mcp__browser__screenshot'
+      ? { result: { content: [{ type: 'image', data: PNG_1280x800, mimeType: 'image/png' }] } }
+      : { result: {} },
+  )
+  // The transcript as the engine hands it to a compaction: one tool call and
+  // its result per screenshot, each message with its handle.
+  const transcript: any[] = []
+  for (let i = 1; i <= 5; i++) {
+    transcript.push({ role: 'assistant', text: '', handle: `a${i}`, toolUses: [{ tool_use_id: `u${i}`, tool: 'mcp__browser__screenshot', input: {} }] })
+    transcript.push({ role: 'user', text: 'note', handle: `r${i}`, toolUses: [], toolResults: [{ tool_use_id: `u${i}`, text: '', isError: false }] })
+  }
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (let i = 1; i <= 5; i++) {
+    await $.tool.call({ tool: 'mcp__browser__screenshot', tool_use_id: `u${i}` } as any)
+  }
+
+  const said = await $.tool.call({ tool: 'mcp__ct-token-saver__settings', prune: true } as any)
+  expect(String(said.result)).toContain('Removing 2 old screenshots')
+
+  // The compaction the request starts, with the engine's transcript.
+  const done = await $.session.compact({
+    trigger: 'plugin',
+    instructions: 'ct-token-saver: remove old screenshots',
+    messages: transcript,
+  } as any)
+  const out = done.messages as any[]
+  expect(out.length).toBe(10)
+  // Assistant messages and the three newest results keep their handles.
+  expect(out.filter(m => m.handle !== undefined).length).toBe(8)
+  const stubbed = out.filter(m => m.handle === undefined)
+  expect(stubbed.map(m => m.toolResults[0].tool_use_id)).toEqual(['u1', 'u2'])
+  expect(stubbed[0].text).toBe('note')
+  expect(stubbed[0].toolResults[0].text).toContain('[screenshot ss1 removed')
+  expect(stubbed[0].toolResults[0].text).toContain('mcp__ct-token-saver__screenshot_retrieve')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Removed 2 old screenshots \(~2\.7k tokens\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /~4\.1k still in the conversation/ })).toBeDefined()
+  await ui.unmount()
+
+  // Retrieval brings the image back as an image block.
+  const back = await $.tool.call({ tool: 'mcp__ct-token-saver__screenshot_retrieve', id: 'ss1', tool_use_id: 'u6' } as any)
+  const content = back.result as { type: string; source?: { data: string } }[]
+  expect(content.some(c => c.type === 'image' && c.source?.data === PNG_1280x800)).toBe(true)
+
+  // A second prune removes nothing new beyond the newest three.
+  const again = await $.tool.call({ tool: 'mcp__ct-token-saver__settings', prune: true } as any)
+  expect(String(again.result)).toContain('Removing 1 old screenshots')
+})
+
+test('pruning leaves a compaction from anyone else to core', async ($, on) => {
+  base(on)
+  const summary = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const done = await $.session.compact({ trigger: 'plugin', messages: [] } as any)
+  expect((done.messages as any[])[0].text).toBe('summary')
+})
