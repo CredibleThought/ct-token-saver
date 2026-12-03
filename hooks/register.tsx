@@ -795,34 +795,34 @@ export const register: Register = on => {
           </Box>
         )}
 
-        {(sh.count > 0 || sh.pruned > 0) && (
-          <Box flexDirection="column">
-            <Text bold>Screenshots · {sh.count} · ~{fmt(sh.tokens)} tokens</Text>
+        <Box flexDirection="column">
+          <Text bold>Screenshots · {sh.count} · ~{fmt(sh.tokens)} tokens</Text>
+          <Text dimColor>
+            {sh.count > 0
+              ? `~${fmt(Math.round(sh.tokens / sh.count))} tokens each · ~${fmt(sh.pending + sh.sent)} still in the conversation`
+              : 'No screenshots yet this session'}
+          </Text>
+          {sh.rereads > 0 && (
+            <Text dimColor>{fmt(sh.rereads)} image tokens re-read by later requests (cache reads, ~0.1× input price)</Text>
+          )}
+          {sh.pruned > 0 && (
             <Text dimColor>
-              ~{fmt(Math.round(sh.tokens / sh.count))} tokens each · ~{fmt(sh.pending + sh.sent)} still in the conversation
+              Removed {sh.pruned} old screenshots (~{fmt(sh.prunedTokens)} tokens) · later requests no longer re-read them
             </Text>
-            {sh.rereads > 0 && (
-              <Text dimColor>{fmt(sh.rereads)} image tokens re-read by later requests (cache reads, ~0.1× input price)</Text>
-            )}
-            {sh.pruned > 0 && (
-              <Text dimColor>
-                Removed {sh.pruned} old screenshots (~{fmt(sh.prunedTokens)} tokens) · later requests no longer re-read them
-              </Text>
-            )}
-            <Box flexDirection="row" flexWrap="wrap" gap={1}>
-              <Button
-                key="prune"
-                label={`Remove old screenshots (keep ${KEEP_SHOTS})`}
-                onPress={() => $.ui.toast(requestPrune($))}
-              />
-              <Button
-                key="autoprune"
-                label={auto ? '[auto-remove on]' : 'auto-remove off'}
-                onPress={() => setAutoPrune($, !auto)}
-              />
-            </Box>
+          )}
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            <Button
+              key="prune"
+              label={`Remove old screenshots (keep ${KEEP_SHOTS})`}
+              onPress={() => $.ui.toast(requestPrune($))}
+            />
+            <Button
+              key="autoprune"
+              label={auto ? '[auto-remove on]' : 'auto-remove off'}
+              onPress={() => setAutoPrune($, !auto)}
+            />
           </Box>
-        )}
+        </Box>
 
         {list.length > 0 && (
           <Box flexDirection="column">

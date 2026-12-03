@@ -408,3 +408,21 @@ test('the pane shows the context window and sets Claude Code\'s auto-compact win
   await clock.advance(0)
   expect(ran).toEqual(['autocompact 200k', 'autocompact auto'])
 })
+
+test('the screenshots section shows before any screenshot, with auto-remove', async ($, on) => {
+  base(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /Screenshots · 0 · ~0 tokens/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /No screenshots yet this session/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /NaN/ })).toBeUndefined()
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'autoprune' })
+  expect(await ui.find({ key: 'autoprune' } as any)).toBeDefined()
+  await ui.unmount()
+  const said = await $.tool.call({ tool: 'mcp__ct-token-saver__settings', prune: true } as any)
+  expect(String(said.result)).toContain('No old screenshots to remove')
+})
