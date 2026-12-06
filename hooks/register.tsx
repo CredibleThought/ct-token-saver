@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Cache, CavemanLevel, Compression, Ctx, HeadroomMode, Residue, Savings, Shots } from '../types'
 import { slice, tokens } from './compress'
@@ -76,6 +76,8 @@ const shots = atom({ plugin: 'ct-token-saver', key: 'shots' } as const, NO_SHOTS
 const autoPrune = atom({ plugin: 'ct-token-saver', key: 'autoPrune' } as const, false)
 const NO_CTX: Ctx = { tokens: null, window: 0, compactWindow: null, threshold: null, isAutoCompactOn: true, source: null }
 const ctx = atom({ plugin: 'ct-token-saver', key: 'ctx' } as const, NO_CTX)
+const detailed = atom({ plugin: 'ct-token-saver', key: 'detailed' } as const, false)
+const windowReply = atom({ plugin: 'ct-token-saver', key: 'windowReply' } as const, null as string | null)
 
 // Auto-compact window choices offered in the pane, as /autocompact takes them.
 const WINDOWS = ['auto', '400k', '200k'] as const
@@ -85,9 +87,9 @@ const SOURCE_LABEL: Record<string, string> = {
   auto: "the model's limit",
   'model-default': "the model's default",
   settings: 'your setting',
-  env: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
-  clientdata: 'your account',
-  experiment: 'an experiment',
+  env: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW, which the buttons cannot override',
+  clientdata: 'auto: tuned for your account',
+  experiment: 'auto: set by an experiment',
   'unknown-model': 'default for an unrecognised model',
 }
 
@@ -99,9 +101,16 @@ function contextLine(c: Ctx): string {
   return `${used} Auto-compacts at ~${c.threshold === null ? '?' : fmt(c.threshold)} tokens (window ${c.compactWindow === null ? '?' : fmt(c.compactWindow)}, ${SOURCE_LABEL[c.source ?? ''] ?? 'unknown'}).`
 }
 
-// Which pane choice the current window matches, if any.
+// Sources the `auto` setting resolves to: the model's limit or default,
+// or a window tuned for the account or by an experiment (which can be
+// smaller than the model's limit, such as 400k).
+const AUTO_SOURCES = new Set(['auto', 'model-default', 'clientdata', 'experiment', 'unknown-model'])
+
+// Which pane choice the current window matches, if any. A window set by
+// the environment variable matches none: the buttons can't change it.
 function windowChoice(c: Ctx): WindowChoice | undefined {
-  if (c.source === 'auto' || c.source === 'model-default') return 'auto'
+  if (c.source === 'env') return undefined
+  if (AUTO_SOURCES.has(c.source ?? '')) return 'auto'
   const hit = (Object.keys(WINDOW_TOKENS) as Exclude<WindowChoice, 'auto'>[]).find(k => WINDOW_TOKENS[k] === c.compactWindow)
   return hit
 }
@@ -126,7 +135,10 @@ async function refreshCtx($: EngineInterface) {
 async function setWindow($: EngineInterface, choice: WindowChoice): Promise<string> {
   const ran = await $.command.run({ command: 'autocompact', args: choice } as never)
   await refreshCtx($)
-  return ran.text ?? `Auto-compact window set to ${choice}.`
+  const reply = ran.text ?? `Auto-compact window set to ${choice}.`
+  // Kept in the pane: it says when an override stops the change.
+  await update($, windowReply, () => reply)
+  return reply
 }
 
 // From a tool call, which holds the turn the command would wait on: run
@@ -210,6 +222,57 @@ function fmt(n: number): string {
 const headroomSaved = (s: Savings) =>
   Math.max(0, s.headroomBefore - s.headroomAfter - s.headroomRetrieved)
 const totalSaved = (s: Savings) => s.cavemanSaved + headroomSaved(s)
+
+// --- Pane graphics -------------------------------------------------------------
+
+type Tone = 'good' | 'warn' | 'bad' | 'none'
+
+// Theme keys for bars, so they follow the person's theme.
+const TONE_COLOR: Record<Tone, string> = { good: 'success', warn: 'warning', bad: 'error', none: 'inactive' }
+// Raw colours for the SVG gauges, drawn as an image outside the theme: mid
+// tones that read on light and dark backgrounds alike.
+const TONE_HEX: Record<Tone, string> = { good: '#3fa65a', warn: '#d29922', bad: '#e5534b', none: '#8b949e' }
+
+const clampPct = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0)
+
+// Higher is better (cache hit rate, share of tool output cut).
+const toneUp = (p: number | null, good: number, warn: number): Tone =>
+  p === null ? 'none' : p >= good ? 'good' : p >= warn ? 'warn' : 'bad'
+// Lower is better (context used against where auto-compact runs).
+const toneDown = (p: number | null, warn: number, bad: number): Tone =>
+  p === null ? 'none' : p >= bad ? 'bad' : p >= warn ? 'warn' : 'good'
+
+export type Gauge = { label: string; pct: number | null; tone: Tone }
+
+const escapeXml = (s: string) => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+
+// A row of ring gauges, one per figure, as one SVG document.
+export function gaugesSvg(gauges: readonly Gauge[]): string {
+  const cell = 100
+  const r = 30
+  const stroke = 8
+  const round = 2 * Math.PI * r
+  const rings = gauges.map((g, i) => {
+    const cx = i * cell + cell / 2
+    const cy = 44
+    const p = g.pct === null ? 0 : clampPct(g.pct)
+    const dash = (p / 100) * round
+    const hex = TONE_HEX[g.tone]
+    return [
+      `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#8b949e" stroke-opacity="0.25" stroke-width="${stroke}"/>`,
+      p > 0
+        ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${hex}" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${round.toFixed(1)}" transform="rotate(-90 ${cx} ${cy})"/>`
+        : '',
+      `<text x="${cx}" y="${cy + 6}" text-anchor="middle" font-family="system-ui, sans-serif" font-size="17" font-weight="600" fill="${hex}">${g.pct === null ? '—' : `${Math.round(p)}%`}</text>`,
+      `<text x="${cx}" y="${cy + r + 22}" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#8b949e">${escapeXml(g.label)}</text>`,
+    ].join('')
+  })
+  const w = gauges.length * cell
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="104" viewBox="0 0 ${w} 104">${rings.join('')}</svg>`
+}
+
+const gaugesAlt = (gauges: readonly Gauge[]) =>
+  gauges.map(g => `${g.label} ${g.pct === null ? 'no data yet' : `${Math.round(clampPct(g.pct))}%`}`).join(', ')
 
 async function bump($: EngineInterface, fn: (s: Savings) => Savings) {
   await update($, session, s => fn(whole(s)))
@@ -714,126 +777,256 @@ export const register: Register = on => {
     const auto = await read($, autoPrune)
     const cx = await read($, ctx)
     const chosen = windowChoice(cx)
+    const reply = await read($, windowReply)
+    const more = await read($, detailed)
     const hSaved = headroomSaved(s)
     const hPct = s.headroomBefore > 0 ? Math.round((hSaved / s.headroomBefore) * 100) : 0
     const checkedPct = s.headroomChecked > 0 ? Math.round((hSaved / s.headroomChecked) * 100) : 0
+    const saved = totalSaved(s)
+    const hit = sessionPct(c)
+    const usedPct = cx.window > 0 && cx.tokens !== null ? (cx.tokens / cx.window) * 100 : null
+    // Where auto-compact runs, as a share of the window; the whole window when it is off.
+    const compactPct = cx.isAutoCompactOn && cx.threshold !== null && cx.window > 0 ? (cx.threshold / cx.window) * 100 : 100
+    const towardCompact = usedPct === null ? null : (usedPct / compactPct) * 100
+    const shotTokens = sh.pending + sh.sent
+    const shotPct = (shotTokens / AUTO_PRUNE_AT) * 100
+
+    // A bar of Boxes: each segment a share of the whole width, on a dim track.
+    type Seg = { pct: number; color: string }
+    const bar = (segs: readonly Seg[], height = 1) => (
+      <Box flexDirection="row" width="100%" height={height} backgroundColor={TONE_COLOR.none}>
+        {segs
+          .map(g => ({ ...g, pct: Math.round(clampPct(g.pct)) }))
+          .filter(g => g.pct > 0)
+          .map(g => (
+            <Box width={`${g.pct}%`} height={height} backgroundColor={g.color} />
+          ))}
+      </Box>
+    )
+    const swatch = (color: string, label: string) => (
+      <Text>
+        <Text color={color}>■</Text> <Text dimColor>{label}</Text>
+      </Text>
+    )
+    const card = (children: RenderChildren, accent = 'subtle') => (
+      <Box flexDirection="column" borderStyle="round" borderColor={accent} paddingX={1} gap={0}>
+        {children}
+      </Box>
+    )
+
+    const gauges: Gauge[] = [
+      { label: 'Cache hit', pct: hit, tone: toneUp(hit, 70, 40) },
+      { label: 'Context', pct: usedPct, tone: toneDown(towardCompact, 70, 90) },
+      { label: 'Output cut', pct: s.headroomChecked > 0 ? checkedPct : null, tone: s.headroomChecked > 0 ? 'good' : 'none' },
+    ]
+    // The terminal has no Svg: its bars below carry the same figures.
+    let gaugeView: RenderChildren = null
+    if (e.surface !== 'terminal') {
+      const { Svg } = $.ui.resolve(e)
+      gaugeView = <Svg source={gaugesSvg(gauges)} alt={gaugesAlt(gauges)} />
+    }
+    const cavemanShare = saved > 0 ? (s.cavemanSaved / saved) * 100 : 0
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column">
-          <Text bold>Saved this session: ~{fmt(totalSaved(s))} tokens</Text>
-          <Text dimColor>All time: ~{fmt(totalSaved(all))} tokens</Text>
-        </Box>
-
-        <Box flexDirection="column">
-          <Text bold>Caveman · {l}</Text>
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            {LEVELS.map(one => (
-              <Button key={`level-${one}`} label={one === l ? `[${one}]` : one} onPress={() => setLevel($, one)} />
-            ))}
-          </Box>
-          <Text dimColor>
-            {s.cavemanTurns} replies · {fmt(s.cavemanOutputTokens)} output tokens · ~{fmt(s.cavemanSaved)} saved (est.)
-          </Text>
-        </Box>
-
-        <Box flexDirection="column">
-          <Text bold>Headroom · {m}</Text>
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            {MODES.map(one => (
-              <Button key={`mode-${one}`} label={one === m ? `[${one}]` : one} onPress={() => setMode($, one)} />
-            ))}
-          </Box>
-          <Text dimColor>
-            {s.headroomCalls} outputs · {fmt(s.headroomBefore)} → {fmt(s.headroomAfter)} tokens · ~{fmt(hSaved)} saved ({hPct}%)
-          </Text>
-          <Text dimColor>
-            Checked {fmt(s.headroomChecked)} tokens of tool output · cut {checkedPct}% of it
-          </Text>
-          {s.headroomRereads > 0 && (
-            <Text dimColor>
-              +{fmt(s.headroomRereads)} cut tokens not re-read by later requests (cache reads, ~0.1× input price)
-            </Text>
-          )}
-          {s.headroomRetrieved > 0 && (
-            <Text dimColor>{fmt(s.headroomRetrieved)} tokens pulled back via retrieve (subtracted)</Text>
-          )}
-        </Box>
-
-        <Box flexDirection="column">
-          <Text bold>Prompt cache · {pct(sessionPct(c))} hit</Text>
-          <Text dimColor>
-            {c.turns} turns · last turn {pct(c.lastPct)} · {fmt(c.read)} read · {fmt(c.written)} written ·{' '}
-            {fmt(c.uncached)} uncached
-          </Text>
-        </Box>
-
-        {cx.window > 0 && (
+        {card(
           <Box flexDirection="column">
-            <Text bold>
-              Context · {cx.tokens === null ? '—' : `${fmt(cx.tokens)} of ${fmt(cx.window)}`}
-              {cx.tokens !== null ? ` (${Math.round((cx.tokens / cx.window) * 100)}%)` : ''}
+            <Text bold color="claude">
+              Saved this session: ~{fmt(saved)} tokens
             </Text>
-            <Text dimColor>
-              {cx.isAutoCompactOn
-                ? `Auto-compacts at ~${cx.threshold === null ? '?' : fmt(cx.threshold)} tokens · window ${cx.compactWindow === null ? '?' : fmt(cx.compactWindow)} (${SOURCE_LABEL[cx.source ?? ''] ?? 'unknown'})`
-                : 'Auto-compact is off'}
-            </Text>
+            <Text dimColor>All time: ~{fmt(totalSaved(all))} tokens</Text>
+            {saved > 0 && bar([
+              { pct: cavemanShare, color: 'claude' },
+              { pct: 100 - cavemanShare, color: 'success' },
+            ])}
+            {saved > 0 && (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {swatch('claude', `caveman ~${fmt(s.cavemanSaved)}`)}
+                {swatch('success', `headroom ~${fmt(hSaved)}`)}
+              </Box>
+            )}
+          </Box>,
+          'claude',
+        )}
+
+        {gaugeView}
+
+        <Button
+          key="details"
+          label={more ? 'Show less' : 'Show details'}
+          onPress={() => update($, detailed, x => !x)}
+        />
+
+        {card(
+          <Box flexDirection="column">
+            <Text bold>Caveman · {l}</Text>
             <Box flexDirection="row" flexWrap="wrap" gap={1}>
-              {WINDOWS.map(w => (
-                <Button
-                  key={`window-${w}`}
-                  label={w === chosen ? `[${w}]` : w}
-                  onPress={async () => $.ui.toast(await setWindow($, w))}
-                />
+              {LEVELS.map(one => (
+                <Button key={`level-${one}`} label={one === l ? `[${one}]` : one} onPress={() => setLevel($, one)} />
               ))}
             </Box>
-            <Text dimColor>
-              Smaller: each request re-reads less, but compaction comes sooner and keeps less detail. Runs Claude Code's
-              own /autocompact: saved in your user settings for the current model.
-            </Text>
-          </Box>
+            {bar([{ pct: CUT[l] * 100, color: 'claude' }])}
+            {more && <Text dimColor>
+              {s.cavemanTurns} replies · {fmt(s.cavemanOutputTokens)} output tokens · ~{fmt(s.cavemanSaved)} saved (est.)
+            </Text>}
+          </Box>,
         )}
 
-        <Box flexDirection="column">
-          <Text bold>Screenshots · {sh.count} · ~{fmt(sh.tokens)} tokens</Text>
-          <Text dimColor>
-            {sh.count > 0
-              ? `~${fmt(Math.round(sh.tokens / sh.count))} tokens each · ~${fmt(sh.pending + sh.sent)} still in the conversation`
-              : 'No screenshots yet this session'}
-          </Text>
-          {sh.rereads > 0 && (
-            <Text dimColor>{fmt(sh.rereads)} image tokens re-read by later requests (cache reads, ~0.1× input price)</Text>
-          )}
-          {sh.pruned > 0 && (
-            <Text dimColor>
-              Removed {sh.pruned} old screenshots (~{fmt(sh.prunedTokens)} tokens) · later requests no longer re-read them
-            </Text>
-          )}
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            <Button
-              key="prune"
-              label={`Remove old screenshots (keep ${KEEP_SHOTS})`}
-              onPress={() => $.ui.toast(requestPrune($))}
-            />
-            <Button
-              key="autoprune"
-              label={auto ? '[auto-remove on]' : 'auto-remove off'}
-              onPress={() => setAutoPrune($, !auto)}
-            />
-          </Box>
-        </Box>
-
-        {list.length > 0 && (
+        {card(
           <Box flexDirection="column">
-            <Text bold>Recent compressions</Text>
-            {list.map(c => (
+            <Text bold>Headroom · {m}</Text>
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              {MODES.map(one => (
+                <Button key={`mode-${one}`} label={one === m ? `[${one}]` : one} onPress={() => setMode($, one)} />
+              ))}
+            </Box>
+            {s.headroomChecked > 0 && bar([
+              { pct: checkedPct, color: 'success' },
+              { pct: 100 - checkedPct, color: 'subtle' },
+            ])}
+            {more && s.headroomChecked > 0 && (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {swatch('success', 'cut')}
+                {swatch('subtle', 'kept')}
+              </Box>
+            )}
+            {more && <Text dimColor>
+              {s.headroomCalls} outputs · {fmt(s.headroomBefore)} → {fmt(s.headroomAfter)} tokens · ~{fmt(hSaved)} saved ({hPct}%)
+            </Text>}
+            {more && <Text dimColor>
+              Checked {fmt(s.headroomChecked)} tokens of tool output · cut {checkedPct}% of it
+            </Text>}
+            {more && s.headroomRereads > 0 && (
               <Text dimColor>
-                {fmt(c.before)} → {fmt(c.after)} · {c.label}
+                +{fmt(s.headroomRereads)} cut tokens not re-read by later requests (cache reads, ~0.1× input price)
               </Text>
-            ))}
-          </Box>
+            )}
+            {more && s.headroomRetrieved > 0 && (
+              <Text dimColor>{fmt(s.headroomRetrieved)} tokens pulled back via retrieve (subtracted)</Text>
+            )}
+          </Box>,
         )}
+
+        {card(
+          <Box flexDirection="column">
+            <Text bold>Prompt cache · {pct(hit)} hit</Text>
+            {c.turns > 0 && (() => {
+              const total = c.read + c.written + c.uncached
+              const share = (n: number) => (total > 0 ? (n / total) * 100 : 0)
+              return bar([
+                { pct: share(c.read), color: TONE_COLOR[toneUp(hit, 70, 40)] },
+                { pct: share(c.written), color: 'suggestion' },
+                { pct: share(c.uncached), color: 'error' },
+              ])
+            })()}
+            {more && c.turns > 0 && (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {swatch(TONE_COLOR[toneUp(hit, 70, 40)], 'read')}
+                {swatch('suggestion', 'written')}
+                {swatch('error', 'uncached')}
+              </Box>
+            )}
+            {more && <Text dimColor>
+              {c.turns} turns · last turn {pct(c.lastPct)} · {fmt(c.read)} read · {fmt(c.written)} written ·{' '}
+              {fmt(c.uncached)} uncached
+            </Text>}
+          </Box>,
+        )}
+
+        {cx.window > 0 &&
+          card(
+            <Box flexDirection="column">
+              <Text bold>
+                Context · {cx.tokens === null ? '—' : `${fmt(cx.tokens)} of ${fmt(cx.window)}`}
+                {cx.tokens !== null ? ` (${Math.round((cx.tokens / cx.window) * 100)}%)` : ''}
+              </Text>
+              {bar([
+                { pct: usedPct ?? 0, color: TONE_COLOR[toneDown(towardCompact, 70, 90)] },
+                { pct: Math.max(0, compactPct - (usedPct ?? 0)), color: TONE_COLOR.none },
+                { pct: 100 - Math.max(compactPct, usedPct ?? 0), color: 'diffRemovedDimmed' },
+              ])}
+              {more && cx.isAutoCompactOn && (
+                <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                  {swatch(TONE_COLOR[toneDown(towardCompact, 70, 90)], 'used')}
+                  {swatch('diffRemovedDimmed', 'past auto-compact')}
+                </Box>
+              )}
+              {more && <Text dimColor>
+                {cx.isAutoCompactOn
+                  ? `Auto-compacts at ~${cx.threshold === null ? '?' : fmt(cx.threshold)} tokens · window ${cx.compactWindow === null ? '?' : fmt(cx.compactWindow)} (${SOURCE_LABEL[cx.source ?? ''] ?? 'unknown'})`
+                  : 'Auto-compact is off'}
+              </Text>}
+              <Box flexDirection="row" flexWrap="wrap" gap={1}>
+                {WINDOWS.map(w => (
+                  <Button
+                    key={`window-${w}`}
+                    label={w === chosen ? `[${w}]` : w}
+                    onPress={async () => $.ui.toast(await setWindow($, w))}
+                  />
+                ))}
+              </Box>
+              {more && reply !== null && <Text dimColor>Last change: {reply}</Text>}
+              {more && <Text dimColor>
+                Smaller: each request re-reads less, but compaction comes sooner and keeps less detail. Runs Claude Code's
+                own /autocompact: saved in your user settings for the current model.
+              </Text>}
+            </Box>,
+          )}
+
+        {card(
+          <Box flexDirection="column">
+            <Text bold>Screenshots · {sh.count} · ~{fmt(sh.tokens)} tokens</Text>
+            {sh.count > 0 && bar([{ pct: shotPct, color: TONE_COLOR[toneDown(shotPct, 60, 100)] }])}
+            {more && sh.count > 0 && (
+              <Text dimColor>
+                ~{fmt(shotTokens)} of {fmt(AUTO_PRUNE_AT)} image tokens {auto ? 'before auto-remove' : 'where auto-remove would run'}
+              </Text>
+            )}
+            {(more || sh.count === 0) && <Text dimColor>
+              {sh.count > 0
+                ? `~${fmt(Math.round(sh.tokens / sh.count))} tokens each · ~${fmt(shotTokens)} still in the conversation`
+                : 'No screenshots yet this session'}
+            </Text>}
+            {more && sh.rereads > 0 && (
+              <Text dimColor>{fmt(sh.rereads)} image tokens re-read by later requests (cache reads, ~0.1× input price)</Text>
+            )}
+            {more && sh.pruned > 0 && (
+              <Text dimColor>
+                Removed {sh.pruned} old screenshots (~{fmt(sh.prunedTokens)} tokens) · later requests no longer re-read them
+              </Text>
+            )}
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              <Button
+                key="prune"
+                label={`Remove old screenshots (keep ${KEEP_SHOTS})`}
+                onPress={() => $.ui.toast(requestPrune($))}
+              />
+              <Button
+                key="autoprune"
+                label={auto ? '[auto-remove on]' : 'auto-remove off'}
+                onPress={() => setAutoPrune($, !auto)}
+              />
+            </Box>
+          </Box>,
+        )}
+
+        {more && list.length > 0 &&
+          card(
+            <Box flexDirection="column">
+              <Text bold>Recent compressions</Text>
+              {list.map(one => (
+                <Box flexDirection="column">
+                  <Text dimColor>
+                    {fmt(one.before)} → {fmt(one.after)} · {one.label}
+                  </Text>
+                  {bar([
+                    { pct: one.before > 0 ? (one.after / one.before) * 100 : 0, color: 'subtle' },
+                    { pct: one.before > 0 ? 100 - (one.after / one.before) * 100 : 0, color: 'success' },
+                  ])}
+                </Box>
+              ))}
+            </Box>,
+          )}
 
         <Button
           key="reset"

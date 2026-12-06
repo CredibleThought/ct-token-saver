@@ -14,6 +14,13 @@ const PANE = {
   },
 } as const
 
+// Mounts the pane with its details shown: most figures live there.
+async function mountDetailed($: any, at: { surface: 'terminal' | 'desktop' }) {
+  const ui = await $.ui.mount({ ...PANE, ...at })
+  if (await ui.find({ type: 'Button', text: /^Show details$/ })) await ui.press({ key: 'details' })
+  return ui
+}
+
 const noisy =
   '\x1b[32mok\x1b[0m   \n' +
   Array.from({ length: 300 }, (_, i) => (i === 150 ? 'ERROR: boom' : `line ${i % 3 === 0 ? 'same' : i}`)).join('\n')
@@ -54,7 +61,7 @@ test('headroom compresses Bash output and the pane counts it', async ($, on) => 
   expect(String(back.result)).toContain('ERROR: boom')
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountDetailed($, { surface })
     expect(await ui.find({ type: 'Text', text: /Headroom · aggressive/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /1 outputs/ })).toBeDefined()
     await ui.press({ key: 'mode-safe' })
@@ -78,7 +85,7 @@ test('caveman adds its prompt section at the chosen level and estimates savings'
     usage: { input_tokens: 0, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' },
   } as any)
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /~300 saved/ })).toBeDefined()
   await ui.press({ key: 'level-off' })
   expect(await ui.find({ type: 'Text', text: /Caveman · off/ })).toBeDefined()
@@ -172,7 +179,7 @@ test('prompt cache hit rate shows in the pane and status, and resets', async ($,
 
   // Session: 9000 read of 11000 input. Last turn: 9000 of 10000.
   expect(statuses[statuses.length - 1]).toContain('cache 82%')
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Prompt cache · 82% hit/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /2 turns · last turn 90%/ })).toBeDefined()
   await ui.press({ key: 'reset' })
@@ -205,12 +212,12 @@ test('headroom counts checked output and cut tokens later requests skip re-readi
   await step(2)
 
   const rereadLine = async () => {
-    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const ui = await mountDetailed($, { surface: 'desktop' })
     const t = await ui.find({ type: 'Text', text: /cut tokens not re-read/ })
     await ui.unmount()
     return t?.text
   }
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Checked \S+ tokens of tool output · cut \d+% of it/ })).toBeDefined()
   await ui.unmount()
   const two = await rereadLine()
@@ -231,7 +238,7 @@ test('totals stored by v0.5.0 load without the new fields', async ($, on) => {
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'make' })
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /NaN/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /Checked \S+ tokens/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /All time: ~2\d tokens/ })).toBeDefined()
@@ -265,7 +272,7 @@ test('screenshots in tool output are counted and their re-reads tallied', async 
   await $.tool.call({ tool: 'mcp__desktop__screenshot' } as any)
 
   const line = async (text: RegExp) => {
-    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const ui = await mountDetailed($, { surface: 'desktop' })
     const t = await ui.find({ type: 'Text', text })
     await ui.unmount()
     return t?.text
@@ -336,7 +343,7 @@ test('pruning stubs out old screenshots, keeps the newest three, and retrieves o
   expect(stubbed[0].toolResults[0].text).toContain('[screenshot ss1 removed')
   expect(stubbed[0].toolResults[0].text).toContain('mcp__ct-token-saver__screenshot_retrieve')
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Removed 2 old screenshots \(~2\.7k tokens\)/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /~4\.1k still in the conversation/ })).toBeDefined()
   await ui.unmount()
@@ -391,11 +398,11 @@ test('the pane shows the context window and sets Claude Code\'s auto-compact win
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountDetailed($, { surface })
     expect(await ui.find({ type: 'Text', text: /Context · 120k of 1\.0M \(12%\)/ })).toBeDefined()
     await ui.unmount()
   }
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Auto-compacts at ~980k tokens · window 1\.0M \(the model's default\)/ })).toBeDefined()
   await ui.press({ key: 'window-200k' })
   expect(ran).toEqual(['autocompact 200k'])
@@ -413,16 +420,70 @@ test('the screenshots section shows before any screenshot, with auto-remove', as
   base(on)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    const ui = await mountDetailed($, { surface })
     expect(await ui.find({ type: 'Text', text: /Screenshots · 0 · ~0 tokens/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /No screenshots yet this session/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /NaN/ })).toBeUndefined()
     await ui.unmount()
   }
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await mountDetailed($, { surface: 'desktop' })
   await ui.press({ key: 'autoprune' })
   expect(await ui.find({ key: 'autoprune' } as any)).toBeDefined()
   await ui.unmount()
   const said = await $.tool.call({ tool: 'mcp__ct-token-saver__settings', prune: true } as any)
   expect(String(said.result)).toContain('No old screenshots to remove')
+})
+
+test('a window auto picks for the account counts as auto, and an env override as none', async ($, on) => {
+  base(on)
+  let source = 'clientdata'
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0, rateLimits: [],
+      context: {
+        tokens: 50_000, window: 1_000_000, percent: 5,
+        breakdown: { rawMaxTokens: 400_000, autocompactSource: source, autoCompactThreshold: 367_000, isAutoCompactEnabled: true },
+      },
+    },
+  }))
+  on('command.run', () => ({ text: 'Auto-compact window for Opus 5.5 set to auto, but a higher-priority override is active (400k tokens)' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  let ui = await mountDetailed($, { surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /window 400k \(auto: tuned for your account\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Button', text: /^\[auto\]$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Button', text: /^\[400k\]$/ })).toBeUndefined()
+  await ui.unmount()
+
+  source = 'env'
+  ui = await mountDetailed($, { surface: 'desktop' })
+  await ui.press({ key: 'window-auto' })
+  expect(await ui.find({ type: 'Text', text: /cannot override/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Last change: .*higher-priority override/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the simple view hides the details until asked, and the desktop draws gauges', async ($, on) => {
+  base(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await desk.find({ type: 'Text', text: /Saved this session/ })).toBeDefined()
+  expect(await desk.find({ type: 'Text', text: /Headroom · safe/ })).toBeDefined()
+  expect(await desk.find({ type: 'Text', text: /Checked \S+ tokens of tool output/ })).toBeUndefined()
+  const gauges = await desk.find({ type: 'Svg' } as any)
+  expect(gauges).toBeDefined()
+  expect(String((gauges as any).props.alt)).toMatch(/Cache hit .*Context .*Output cut \d+%/)
+  expect(String((gauges as any).props.source)).not.toContain('NaN')
+
+  await desk.press({ key: 'details' })
+  expect(await desk.find({ type: 'Text', text: /Checked \S+ tokens of tool output/ })).toBeDefined()
+  expect(await desk.find({ type: 'Button', text: /^Show less$/ })).toBeDefined()
+  await desk.press({ key: 'details' })
+  expect(await desk.find({ type: 'Text', text: /Checked \S+ tokens of tool output/ })).toBeUndefined()
+
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await term.find({ type: 'Svg' } as any)).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /Saved this session/ })).toBeDefined()
 })

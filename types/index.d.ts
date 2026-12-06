@@ -92,6 +92,10 @@ declare module 'claude-code' {
       shots: Shots
       autoPrune: boolean
       ctx: Ctx
+      // What Claude Code's /autocompact answered to the last window change.
+      windowReply: string | null
+      // The pane shows its full figures and explanations, not the simple view.
+      detailed: boolean
     }
   }
 }
