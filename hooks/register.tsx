@@ -766,7 +766,7 @@ export const register: Register = on => {
   // --- The pane --------------------------------------------------------------
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Select } = $.ui.resolve(e)
     const l = await read($, level)
     const m = await read($, headroom)
     const s = whole(await read($, session))
@@ -790,6 +790,17 @@ export const register: Register = on => {
     const towardCompact = usedPct === null ? null : (usedPct / compactPct) * 100
     const shotTokens = sh.pending + sh.sent
     const shotPct = (shotTokens / AUTO_PRUNE_AT) * 100
+
+    // Settings are drop lists in line with each card's title. A mobile app
+    // may not draw a Select (it gets an empty Box instead), so there each
+    // setting keeps its row of buttons under the title.
+    const picks = e.surface !== 'mobile'
+    const heading = (title: RenderChildren, picker: RenderChildren) => (
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} alignItems="center">
+        <Text bold>{title}</Text>
+        {picker}
+      </Box>
+    )
 
     // A bar of Boxes: each segment a share of the whole width, on a dim track.
     type Seg = { pct: number; color: string }
@@ -859,12 +870,26 @@ export const register: Register = on => {
 
         {card(
           <Box flexDirection="column">
-            <Text bold>Caveman · {l}</Text>
-            <Box flexDirection="row" flexWrap="wrap" gap={1}>
-              {LEVELS.map(one => (
-                <Button key={`level-${one}`} label={one === l ? `[${one}]` : one} onPress={() => setLevel($, one)} />
-              ))}
-            </Box>
+            {picks ? (
+              heading(
+                'Caveman',
+                <Select
+                  key="level"
+                  options={LEVELS.map(one => ({ value: one }))}
+                  value={l}
+                  onSelect={v => setLevel($, v as CavemanLevel)}
+                />,
+              )
+            ) : (
+              <Box flexDirection="column">
+                <Text bold>Caveman · {l}</Text>
+                <Box flexDirection="row" flexWrap="wrap" gap={1}>
+                  {LEVELS.map(one => (
+                    <Button key={`level-${one}`} label={one === l ? `[${one}]` : one} onPress={() => setLevel($, one)} />
+                  ))}
+                </Box>
+              </Box>
+            )}
             {bar([{ pct: CUT[l] * 100, color: 'claude' }])}
             {more && <Text dimColor>
               {s.cavemanTurns} replies · {fmt(s.cavemanOutputTokens)} output tokens · ~{fmt(s.cavemanSaved)} saved (est.)
@@ -874,12 +899,26 @@ export const register: Register = on => {
 
         {card(
           <Box flexDirection="column">
-            <Text bold>Headroom · {m}</Text>
-            <Box flexDirection="row" flexWrap="wrap" gap={1}>
-              {MODES.map(one => (
-                <Button key={`mode-${one}`} label={one === m ? `[${one}]` : one} onPress={() => setMode($, one)} />
-              ))}
-            </Box>
+            {picks ? (
+              heading(
+                'Headroom',
+                <Select
+                  key="mode"
+                  options={MODES.map(one => ({ value: one }))}
+                  value={m}
+                  onSelect={v => setMode($, v as HeadroomMode)}
+                />,
+              )
+            ) : (
+              <Box flexDirection="column">
+                <Text bold>Headroom · {m}</Text>
+                <Box flexDirection="row" flexWrap="wrap" gap={1}>
+                  {MODES.map(one => (
+                    <Button key={`mode-${one}`} label={one === m ? `[${one}]` : one} onPress={() => setMode($, one)} />
+                  ))}
+                </Box>
+              </Box>
+            )}
             {s.headroomChecked > 0 && bar([
               { pct: checkedPct, color: 'success' },
               { pct: 100 - checkedPct, color: 'subtle' },
@@ -936,10 +975,18 @@ export const register: Register = on => {
         {cx.window > 0 &&
           card(
             <Box flexDirection="column">
-              <Text bold>
-                Context · {cx.tokens === null ? '—' : `${fmt(cx.tokens)} of ${fmt(cx.window)}`}
-                {cx.tokens !== null ? ` (${Math.round((cx.tokens / cx.window) * 100)}%)` : ''}
-              </Text>
+              {heading(
+                `Context · ${cx.tokens === null ? '—' : `${fmt(cx.tokens)} of ${fmt(cx.window)}`}${cx.tokens !== null ? ` (${Math.round((cx.tokens / cx.window) * 100)}%)` : ''}`,
+                picks ? (
+                  <Select
+                    key="window"
+                    label="compact at"
+                    options={WINDOWS.map(w => ({ value: w }))}
+                    value={chosen}
+                    onSelect={async v => $.ui.toast(await setWindow($, v as WindowChoice))}
+                  />
+                ) : null,
+              )}
               {bar([
                 { pct: usedPct ?? 0, color: TONE_COLOR[toneDown(towardCompact, 70, 90)] },
                 { pct: Math.max(0, compactPct - (usedPct ?? 0)), color: TONE_COLOR.none },
@@ -956,7 +1003,7 @@ export const register: Register = on => {
                   ? `Auto-compacts at ~${cx.threshold === null ? '?' : fmt(cx.threshold)} tokens · window ${cx.compactWindow === null ? '?' : fmt(cx.compactWindow)} (${SOURCE_LABEL[cx.source ?? ''] ?? 'unknown'})`
                   : 'Auto-compact is off'}
               </Text>}
-              <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              {!picks && <Box flexDirection="row" flexWrap="wrap" gap={1}>
                 {WINDOWS.map(w => (
                   <Button
                     key={`window-${w}`}
@@ -964,7 +1011,7 @@ export const register: Register = on => {
                     onPress={async () => $.ui.toast(await setWindow($, w))}
                   />
                 ))}
-              </Box>
+              </Box>}
               {more && reply !== null && <Text dimColor>Last change: {reply}</Text>}
               {more && <Text dimColor>
                 Smaller: each request re-reads less, but compaction comes sooner and keeps less detail. Runs Claude Code's

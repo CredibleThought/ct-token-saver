@@ -15,10 +15,15 @@ const PANE = {
 } as const
 
 // Mounts the pane with its details shown: most figures live there.
-async function mountDetailed($: any, at: { surface: 'terminal' | 'desktop' }) {
+async function mountDetailed($: any, at: { surface: 'terminal' | 'desktop' | 'mobile' }) {
   const ui = await $.ui.mount({ ...PANE, ...at })
   if (await ui.find({ type: 'Button', text: /^Show details$/ })) await ui.press({ key: 'details' })
   return ui
+}
+
+// The value a setting's drop list shows.
+async function picked(ui: any, key: string): Promise<string | undefined> {
+  return (await ui.find({ type: 'Select', key }))?.props.value
 }
 
 const noisy =
@@ -62,11 +67,11 @@ test('headroom compresses Bash output and the pane counts it', async ($, on) => 
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await mountDetailed($, { surface })
-    expect(await ui.find({ type: 'Text', text: /Headroom · aggressive/ })).toBeDefined()
+    expect(await picked(ui, 'mode')).toBe('aggressive')
     expect(await ui.find({ type: 'Text', text: /1 outputs/ })).toBeDefined()
-    await ui.press({ key: 'mode-safe' })
-    expect(await ui.find({ type: 'Text', text: /Headroom · safe/ })).toBeDefined()
-    await ui.press({ key: 'mode-aggressive' })
+    await ui.select({ key: 'mode', value: 'safe' })
+    expect(await picked(ui, 'mode')).toBe('safe')
+    await ui.select({ key: 'mode', value: 'aggressive' })
     await ui.unmount()
   }
 })
@@ -87,8 +92,8 @@ test('caveman adds its prompt section at the chosen level and estimates savings'
 
   const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /~300 saved/ })).toBeDefined()
-  await ui.press({ key: 'level-off' })
-  expect(await ui.find({ type: 'Text', text: /Caveman · off/ })).toBeDefined()
+  await ui.select({ key: 'level', value: 'off' })
+  expect(await picked(ui, 'level')).toBe('off')
   await ui.unmount()
 
   const after = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as any)
@@ -404,7 +409,7 @@ test('the pane shows the context window and sets Claude Code\'s auto-compact win
   }
   const ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Auto-compacts at ~980k tokens · window 1\.0M \(the model's default\)/ })).toBeDefined()
-  await ui.press({ key: 'window-200k' })
+  await ui.select({ key: 'window', value: '200k' })
   expect(ran).toEqual(['autocompact 200k'])
   expect(await ui.find({ type: 'Text', text: /Auto-compacts at ~180k tokens · window 200k \(your setting\)/ })).toBeDefined()
   await ui.unmount()
@@ -451,13 +456,12 @@ test('a window auto picks for the account counts as auto, and an env override as
 
   let ui = await mountDetailed($, { surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /window 400k \(auto: tuned for your account\)/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', text: /^\[auto\]$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Button', text: /^\[400k\]$/ })).toBeUndefined()
+  expect(await picked(ui, 'window')).toBe('auto')
   await ui.unmount()
 
   source = 'env'
   ui = await mountDetailed($, { surface: 'desktop' })
-  await ui.press({ key: 'window-auto' })
+  await ui.select({ key: 'window', value: 'auto' })
   expect(await ui.find({ type: 'Text', text: /cannot override/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Last change: .*higher-priority override/ })).toBeDefined()
   await ui.unmount()
@@ -470,7 +474,8 @@ test('the simple view hides the details until asked, and the desktop draws gauge
 
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await desk.find({ type: 'Text', text: /Saved this session/ })).toBeDefined()
-  expect(await desk.find({ type: 'Text', text: /Headroom · safe/ })).toBeDefined()
+  expect(await picked(desk, 'mode')).toBe('safe')
+  expect(await desk.find({ type: 'Text', text: /Headroom · / })).toBeUndefined()
   expect(await desk.find({ type: 'Text', text: /Checked \S+ tokens of tool output/ })).toBeUndefined()
   const gauges = await desk.find({ type: 'Svg' } as any)
   expect(gauges).toBeDefined()
@@ -486,4 +491,15 @@ test('the simple view hides the details until asked, and the desktop draws gauge
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await term.find({ type: 'Svg' } as any)).toBeUndefined()
   expect(await term.find({ type: 'Text', text: /Saved this session/ })).toBeDefined()
+})
+
+test('mobile keeps button rows for the settings, since it may not draw a Select', async ($, on) => {
+  base(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await mountDetailed($, { surface: 'mobile' })
+  expect(await ui.find({ type: 'Select' } as any)).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Caveman · full/ })).toBeDefined()
+  await ui.press({ key: 'mode-aggressive' })
+  expect(await ui.find({ type: 'Text', text: /Headroom · aggressive/ })).toBeDefined()
+  await ui.unmount()
 })
